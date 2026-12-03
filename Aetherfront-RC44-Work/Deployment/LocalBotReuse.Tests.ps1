@@ -39,6 +39,7 @@ $writer=[IO.FileStream]::new($log,[IO.FileMode]::Open,[IO.FileAccess]::Write,([I
 try{Check (Test-LocalBotStartupBanner $log) 'Live shared writer and large log read safely with bounded startup prefix'}finally{$writer.Dispose()}
 $source=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Install-LocalBot.ps1') -Raw
 Check ($source.IndexOf('Get-ReusableLocalBot') -lt $source.IndexOf('npm-cache')) 'Verified reuse precedes dependency reinstall and task stops'
+Check ($source.IndexOf('if($ReuseOnly){throw') -gt $source.IndexOf('Get-ReusableLocalBot') -and $source.IndexOf('if($ReuseOnly){throw') -lt $source.IndexOf('npm-cache')) 'Game-only release fails closed before bot install or task writes'
 Check ($source.Contains('TotalSeconds -lt 300')) 'Changed bot keeps bounded cold-start budget'
 # Exercise reuse orchestration with synthetic process/task metadata. Real
 # identity checks stay enabled; no OS task or process is queried or changed.

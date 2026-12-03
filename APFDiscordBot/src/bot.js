@@ -419,12 +419,6 @@ export function commands() {
   ].map(item => item.toJSON());
 }
 
-function discordAuditResult(action, result) {
-  if (action !== 'scheduled-backup' && action !== 'universe-backup') return result;
-  const { id, size, fileCount, complete, consistency, skipped } = result ?? {};
-  return { id, size, fileCount, complete, consistency, skipped };
-}
-
 export class DiscordBot {
   constructor(config, controller, universe, updates = null) {
     this.config = config; this.controller = controller; this.universe = universe; this.updates = updates; this.maintenance = false; this.maintenanceUntil = null; this.lifecycleBusy = false; this.dashboardMessage = null; this.cooldowns = new Map(); this.chatCooldowns = new Map(); this.recentChats = new Map(); this.recentChatContents = new Map(); this.crossSourceChats = new Map(); this.outboundChats = new Map(); this.chatDeliveryQueue = new Map(); this.chatRetryTimer = null; this.chatFlushPromise = null; this.chatDeliveryLedger = []; this.restartChatDeliveries = []; this.pendingActions = new Map(); this.discordReady = false; this.discordInitPromise = null; this.startupAnnounced = false; this.statePath = path.join(config.__root || process.cwd(), 'state', 'bot-state.json'); this.auditPath = path.join(config.__root || process.cwd(), 'state', 'audit.jsonl');
@@ -896,18 +890,9 @@ export class DiscordBot {
     if (safeAction.toLowerCase() === 'say' && safeResult && typeof safeResult === 'object' && safeResult.command) safeResult.command = '<redacted>';
     const record = { at: new Date().toISOString(), actorId: actor?.user?.id || null, actor: who, action: safeAction, result: safeResult };
     await appendJsonLine(this.auditPath, record).catch(error => console.error('Audit write failed:', error));
-    if (safeAction !== 'scheduled-backup')
-      await this.sendConsole('**' + who + '** · ' + safeAction + ' · ' + JSON.stringify(discordAuditResult(safeAction, record.result))).catch(() => {});
+    await this.sendConsole('**' + who + '** · ' + safeAction + ' · ' + JSON.stringify(record.result)).catch(() => {});
   }
-  async auditTail(lines = 20) {
-    const tail = await tailText(this.auditPath, Math.max(1, Math.min(40, lines)));
-    return tail.split(/\r?\n/).filter(Boolean).map(line => {
-      try {
-        const record = JSON.parse(line);
-        return JSON.stringify({ ...record, result: discordAuditResult(record.action, record.result) });
-      } catch { return '[Unreadable audit record omitted]'; }
-    }).join('\n') || 'No local audit records.';
-  }
+  async auditTail(lines = 20) { return tailText(this.auditPath, Math.max(1, Math.min(40, lines))) || 'No local audit records.'; }
   async recordEvent(type, data = {}) { await appendJsonLine(this.eventPath, { at: new Date().toISOString(), type, ...data }).catch(error => console.error('Event write failed:', error)); }
   async eventTail(lines = 20) { return tailText(this.eventPath, Math.max(1, Math.min(80, lines))) || 'No local events.'; }
   allowedChannel(interaction, key) { const expected = channelId(this.config, key); return !expected || interaction.channelId === expected; }

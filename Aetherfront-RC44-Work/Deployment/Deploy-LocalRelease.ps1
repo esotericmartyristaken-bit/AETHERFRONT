@@ -143,7 +143,8 @@ try{
     $initialBridge=Invoke-LocalDeploymentBridge $node (Join-Path $bundle 'Aetherfront-RC44-Work/Deployment') $BotConfig 'status'
     $report.previousGamePid=$initialBridge.serverPid
     . (Join-Path $bundle 'Aetherfront-RC44-Work/Deployment/Install-LocalBot.ps1')
-    $localBot=Install-LocalBot $bundle $hostSettings $BotConfig
+    $gameOnly=$ArchiveSha256 -ceq '90c71750ff5c6b3199b85d61a0eb3554ac1ed17ceb5234a7647b557078bd17b9'
+    $localBot=Install-LocalBot $bundle $hostSettings $BotConfig -ReuseOnly:$gameOnly
     $report.localBot=$localBot
     $publicationProbe.Dispose();$publicationProbe=$null
     if(-not $env:APF_DISCORD_TOKEN){$env:APF_DISCORD_TOKEN=[Environment]::GetEnvironmentVariable('APF_DISCORD_TOKEN','User')}

@@ -8,7 +8,7 @@ function Assert-LocalBotIdle($Settings,$Configuration) {
         if($request.phase -notin @('healthy','blocked')){throw 'A native operation appeared during local preparation; preserve it for review'}
     }
 }
-function Install-LocalBot([string]$Bundle,$Settings,[string]$BotConfig) {
+function Install-LocalBot([string]$Bundle,$Settings,[string]$BotConfig,[switch]$ReuseOnly) {
     $configuration=Get-Content -LiteralPath $BotConfig -Raw|ConvertFrom-Json
     if($configuration.updates.hostDeploymentMode -cne 'local-only' -or $configuration.updates.githubDeployment.enabled -ne $false){throw 'Local-only host deployment configuration required'}
     $state=Get-Content -LiteralPath (Join-Path $Settings.botRoot $configuration.updates.stateFile) -Raw|ConvertFrom-Json
@@ -23,6 +23,7 @@ function Install-LocalBot([string]$Bundle,$Settings,[string]$BotConfig) {
     Assert-LocalBotIdle $Settings $configuration
     $existing=Get-ReusableLocalBot $Bundle $Settings $bot $remote $sid.Value
     if($existing){Assert-LocalBotIdle $Settings $configuration;return $existing}
+    if($ReuseOnly){throw 'Game-only release requires the matching authenticated bot; no bot task changes attempted'}
     $runtime=Join-Path $Bundle 'BotRuntime'
     if(Test-Path -LiteralPath $runtime){throw 'Use a new immutable local bot runtime'}
     $null=[IO.Directory]::CreateDirectory($runtime)
