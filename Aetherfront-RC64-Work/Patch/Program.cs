@@ -7,6 +7,7 @@ using Mono.Cecil.Cil;
 if (args.Length != 4) throw new ArgumentException("MODE PINNED_INPUT DONOR_OR_DASH NEW_OUTPUT");
 string mode=args[0], input=Path.GetFullPath(args[1]), output=Path.GetFullPath(args[3]);
 var pins=new Dictionary<string,string>{
+ ["snapshot-backpressure"]="bf59c98007f29bdc9f95a0884456e24967ec8c3dddbedbcdb0836cc61fd43b39",
  ["sender"]="9970de519464348dfc90c2aea81e83e3d697b7356020ba54cd684a1750967875",
  ["tracking-reference"]="b4b18584eb00cf62c7b4993542b00aa7c5a6f906fd51deace51aebd908130113",
  ["tracking"]="b4b18584eb00cf62c7b4993542b00aa7c5a6f906fd51deace51aebd908130113",
@@ -53,11 +54,12 @@ if(mode is "server" or "client"){
  }
  var size=wire.Methods.Single(m=>m.Name=="InternalGetMessageSize");var ret=size.Body.Instructions.Last();size.Body.GetILProcessor().InsertBefore(ret,Instruction.Create(OpCodes.Ldc_I4,8));size.Body.GetILProcessor().InsertBefore(ret,Instruction.Create(OpCodes.Add));allowed.Add(size.FullName);
 }
-if(mode is "personal" or "server" or "clock" or "tracking" or "sender"){
+if(mode is "personal" or "server" or "clock" or "tracking" or "sender" or "snapshot-backpressure"){
  using var donor=AssemblyDefinition.ReadAssembly(args[2],new ReaderParameters{AssemblyResolver=resolver});
  var roots=mode=="personal"?new[]{"Aetherfront.Personal.Client.ResearchQueue","Aetherfront.Personal.Client.ResearchSync"}:mode=="clock"?new[]{"Aetherfront.Continuity.Server.PersonalClockServer"}:new[]{"Aetherfront.Synchronization.Server.RecoveryJournal","Aetherfront.Synchronization.Server.BoundaryServer","Aetherfront.Synchronization.BoundaryWire"};
  if(mode=="tracking")roots=new[]{"Aetherfront.Tracking.TrackingCatalog","Aetherfront.Tracking.Wire","Aetherfront.Tracking.Marker","Aetherfront.Tracking.DeepFreezeProjectionHold"};
  if(mode=="sender")roots=new[]{"Aetherfront.Synchronization.TransportCapacity","Aetherfront.Synchronization.Server.ServerTraffic"};
+ if(mode=="snapshot-backpressure")roots=new[]{"Aetherfront.Synchronization.TransportCapacity","Aetherfront.Synchronization.Server.ServerTraffic","Aetherfront.Synchronization.Server.SnapshotTransport"};
  var sources=roots.Select(n=>donor.MainModule.GetType(n)??throw new IOException("Missing donor type "+n)).SelectMany(All).ToArray();
  var typeMap=new Dictionary<string,TypeDefinition>();var methodMap=new Dictionary<string,MethodDefinition>();var fieldMap=new Dictionary<string,FieldDefinition>();
  bool Local(TypeReference t)=>t.Scope?.Name==donor.Name.Name||t.Scope?.Name==donor.MainModule.Name||t.Scope?.Name==target.Name.Name||t.Scope?.Name==module.Name;
@@ -88,11 +90,11 @@ if(mode is "personal" or "server" or "clock" or "tracking" or "sender"){
   Instruction? At(Instruction? i)=>i==null?null:code[i];foreach(var e in s.Body.ExceptionHandlers)n.Body.ExceptionHandlers.Add(new ExceptionHandler(e.HandlerType){TryStart=At(e.TryStart),TryEnd=At(e.TryEnd),HandlerStart=At(e.HandlerStart),HandlerEnd=At(e.HandlerEnd),FilterStart=At(e.FilterStart),CatchType=e.CatchType==null?null:Type(e.CatchType)});
  }
  foreach(var s in sources){var n=typeMap[s.FullName];foreach(var m in s.Methods)Body(m,methodMap[m.FullName]);foreach(var p in s.Properties)n.Properties.Add(new PropertyDefinition(p.Name,p.Attributes,Type(p.PropertyType)){GetMethod=p.GetMethod==null?null:methodMap[p.GetMethod.FullName],SetMethod=p.SetMethod==null?null:methodMap[p.SetMethod.FullName]});var old=priorTypes.SingleOrDefault(t=>t.FullName==s.FullName);if(old!=null)foreach(var a in old.CustomAttributes)n.CustomAttributes.Add(a);}
- if(mode=="sender"){
+ if(mode is "sender" or "snapshot-backpressure"){
   var traffic=roots[1];
   var nativeDrain=priorTypes.Single(t=>t.FullName==traffic).Methods.Single(m=>m.Name=="Drain");
   if(!nativeDrain.HasBody||nativeDrain.Body.Instructions.Any(i=>i.OpCode==OpCodes.Throw))
-   throw new IOException("Expected the RC67 native queue drain");
+   throw new IOException("Expected the preserved native queue drain");
   Body(nativeDrain,methodMap[nativeDrain.FullName]);
  }
  if(mode=="tracking"){

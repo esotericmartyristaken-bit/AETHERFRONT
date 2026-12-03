@@ -22,6 +22,12 @@ namespace Aetherfront.Synchronization.Server
         // Replaced with the pinned native budget getter/TryDequeue by the release graft.
         static bool Drain(ClientStructure client, out IServerMessageBase message) => throw new NotImplementedException("Native budget graft required.");
         public static bool AllowEnqueue(IServerMessageBase message) => message?.Data != null && !TrafficScheduler.Cosmetic(message.Data);
+        public static bool CanQueueSnapshot(ClientStructure client)
+        {
+            var state = States.GetValue(client, _ => new State());
+            lock (state.Gate)
+                return state.Queue.Bytes < 2097152L && !Capacity.HasBulkBacklog(LidgrenServer.Server, client.Connection);
+        }
         public static void Enqueue(ClientStructure client, IServerMessageBase message)
         {
             if (client == null || client.DisconnectClient || !AllowEnqueue(message)) return;

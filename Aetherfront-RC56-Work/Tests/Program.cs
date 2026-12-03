@@ -19,10 +19,12 @@ using LmpCommon.Message.Data.Vessel;
 using LmpCommon.Message.Data.Warp;
 using LmpCommon.Message.Data.Aetherfront;
 using LmpCommon.Message.Interface;
+using LmpCommon.Message.Server;
 using Server.Aetherfront;
 using Server.Client;
 using Server.Context;
 using Server.Message.Base;
+using Server.Server;
 using Server.Settings.Structures;
 using Server.System;
 using Server.System.Vessel;
@@ -39,7 +41,8 @@ internal static class Program
  { bool rejected = false; try { action(); } catch (Exception) { rejected = true; } Check(rejected, name); }
  static void Main(string[] args)
  {
-  if (args.Length != 3) throw new ArgumentException("NEW_FIXTURE_ROOT READ_ONLY_RUNTIME READ_ONLY_CREW_SEED");
+  bool snapshotOnly = args.Length == 4 && args[3] == "--snapshot-only";
+  if (args.Length != 3 && !snapshotOnly) throw new ArgumentException("NEW_FIXTURE_ROOT READ_ONLY_RUNTIME READ_ONLY_CREW_SEED [--snapshot-only]");
   root = Path.GetFullPath(args[0]);
   if (!root.StartsWith(@"C:\Users\Administrator\Desktop\APF\UpdateBuilds\RC56-Sync-Fixture\", StringComparison.OrdinalIgnoreCase) || Directory.Exists(root))
    throw new IOException("A fresh RC56 isolated fixture root is required; production is never a test target.");
@@ -49,7 +52,7 @@ internal static class Program
   if (!crewSeed.StartsWith(@"C:\Users\Administrator\Desktop\APF\UpdateBuilds\RC56-Sync-Fixture\", StringComparison.OrdinalIgnoreCase) || !Directory.Exists(crewSeed)) throw new IOException("Isolated crew seed required.");
   System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += (_, name) =>
   { string path = Path.Combine(runtime, name.Name + ".dll"); return File.Exists(path) ? System.Runtime.Loader.AssemblyLoadContext.Default.LoadFromAssemblyPath(path) : null; };
-  Run();
+  if (snapshotOnly) RunSnapshotFixture(); else Run();
   File.WriteAllText(Path.Combine(root, "results.json"), System.Text.Json.JsonSerializer.Serialize(new { utc = DateTime.UtcNow, checks, passed = Passed, measurements = Measurements, phases = SyncTimings.Summary() }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
   Console.WriteLine("PASS " + checks + " RC56 isolated assertions; no production process or files changed.");
  }
@@ -312,13 +315,22 @@ internal static class Program
   Check(latency.ElapsedMilliseconds < 1000, "Blocked gameplay does not block packet intake"); release.Set();
   Check(done.Wait(5000) && ids.Count == 1, "Native mutations remain serial; no unsafe parallel gameplay handlers introduced");
  }
- static void NativeFixture()
+ static void InitializeNativeFixture()
  {
   ServerContext.ConfigDirectory = Path.Combine(root, "Config"); Directory.CreateDirectory(ServerContext.ConfigDirectory);
   ServerContext.UniverseDirectory = Path.Combine(root, "Universe"); Directory.CreateDirectory(ServerContext.UniverseDirectory);
   GeneralSettings.SettingsStore.GameMode = GameMode.Sandbox; GeneralSettings.SettingsStore.ModControl = false;
   typeof(AetherfrontServerSystem).GetMethod("Initialize", PrivateStatic, null, new[] { typeof(string), typeof(string) }, null)!.Invoke(null, new object[] { root, "rc56-isolated" });
   TimeContext.StartTime = DateTime.UtcNow; WarpContext.Subspaces.Clear(); WarpContext.Subspaces.TryAdd(0, new Subspace(0, 1000)); WarpContext.NextSubspaceId = 1;
+ }
+ [MethodImpl(MethodImplOptions.NoInlining)] static void RunSnapshotFixture()
+ {
+  InitializeNativeFixture();
+  SnapshotPipeline(Client("SnapshotFixture"));
+ }
+ static void NativeFixture()
+ {
+  InitializeNativeFixture();
   var client = Client("SyncFixture"); Server.System.WarpSystemSender.SendAllSubspaces(client);
   var request = new ClientMessageFactory().CreateNewMessageData<WarpNewSubspaceMsgData>(); request.PlayerCreator = client.PlayerName;
   request.ServerTimeDifference = WarpContext.Subspaces[client.Subspace].Time + 5; BoundaryWire.Set(request, 1234567, 1);
@@ -394,6 +406,22 @@ internal static class Program
    ExpectedRevision = updated.Revision - 1, Body = "apf-state-delta-1" });
   Check(SpinWait.SpinUntil(() => SnapshotTransport.Coalesced > coalesced, 15000) && SnapshotTransport.FullReplies == fullReplies && SnapshotTransport.DeltaReplies == deltaReplies,
    "World revision changes do not accumulate another unacknowledged full snapshot");
+
+  var slow = Client("SnapPressure");
+  var other = Client("SnapIndependent");
+  var bulk = ServerContext.ServerMessageFactory.CreateNewMessageData<AetherfrontCommandReplyMsgData>();
+  bulk.PayloadJson = new string('x', 3 * 1024 * 1024);
+  MessageQueuer.SendToClient<AetherfrontSrvMsg>(slow, bulk);
+  Check(!ServerTraffic.CanQueueSnapshot(slow) && ServerTraffic.CanQueueSnapshot(other), "Snapshot admission measures only the destination backlog");
+  long deferred = SnapshotTransport.BackpressureRetries;
+  for (int i = 0; i < 16; i++)
+   SnapshotTransport.Enqueue(slow, new AetherfrontWireRequest { Operation = AetherfrontWireOperation.SnapshotRequest, ExpectedRevision = -1, Body = "apf-state-delta-1" });
+  Check(SpinWait.SpinUntil(() => SnapshotTransport.BackpressureRetries > deferred, 15000), "Slow peer snapshot is deferred while bulk is still queued");
+  SnapshotTransport.Enqueue(other, new AetherfrontWireRequest { Operation = AetherfrontWireOperation.SnapshotRequest, ExpectedRevision = -1, Body = "apf-state-delta-1" });
+  Check(SpinWait.SpinUntil(() => Drain(other).OfType<AetherfrontCommandReplyMsgData>().Any(), 15000), "Deferred peer does not block the shared snapshot encoder");
+  var backlog = Drain(slow).OfType<AetherfrontCommandReplyMsgData>().ToArray();
+  Check(backlog.Length == 1 && ReferenceEquals(backlog[0], bulk), "No duplicate full snapshot accumulates and existing reliable traffic survives");
+  Check(SpinWait.SpinUntil(() => Drain(slow).OfType<AetherfrontCommandReplyMsgData>().Any(), 15000), "Deferred snapshot automatically resumes without another request");
  }
  static ClientStructure Client(string name)
  {
@@ -412,7 +440,10 @@ internal static class Program
   var table = typeof(ServerTraffic).GetField("States", PrivateStatic)!.GetValue(null)!; object?[] args = { client, null };
   if (!(bool)table.GetType().GetMethod("TryGetValue")!.Invoke(table, args)!) return new();
   var queue = (TrafficScheduler)args[1]!.GetType().GetField("Queue", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(args[1])!;
-  var result = new List<IMessageData>(); while (queue.TryTake((_, _) => true, out var message)) result.Add(message.Data); return result;
+  var gate = args[1]!.GetType().GetField("Gate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(args[1])!;
+  var result = new List<IMessageData>();
+  lock (gate) while (queue.TryTake((_, _) => true, out var message)) result.Add(message.Data);
+  return result;
  }
  static void Store()
  {

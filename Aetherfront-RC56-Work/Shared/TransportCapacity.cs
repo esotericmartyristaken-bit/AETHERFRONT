@@ -53,6 +53,14 @@ namespace Aetherfront.Synchronization
                 return watch.Blocked(Stopwatch.GetTimestamp(), (long)connectionBytes.GetValue(connection),
                     (int)connectionMessages.GetValue(connection), ((Dictionary<byte[], int>)connectionBuffers.GetValue(connection)).Count);
         }
+        public bool HasBulkBacklog(NetPeer peer, NetConnection connection)
+        {
+            if (peer == null || connection == null) return false;
+            if (!ReferenceEquals(owner.GetValue(connection), peer)) return true;
+            lock (connectionGate.GetValue(connection)) lock (peerGate.GetValue(peer))
+                return (long)connectionBytes.GetValue(connection) >= 2097152L ||
+                    (int)connectionMessages.GetValue(connection) >= 2048;
+        }
         public bool CanSend(NetPeer peer, NetConnection connection, IMessageBase message, int size)
         {
             if (message.NetDeliveryMethod == NetDeliveryMethod.Unreliable || message.NetDeliveryMethod == NetDeliveryMethod.UnreliableSequenced) return true;

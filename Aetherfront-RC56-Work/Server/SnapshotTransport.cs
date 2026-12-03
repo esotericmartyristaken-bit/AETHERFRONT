@@ -26,6 +26,7 @@ namespace Aetherfront.Synchronization.Server
             internal AetherfrontState Last, Previous;
             internal string LastJson, PreviousJson;
             internal long LastExpected = long.MinValue, LastRevision = -1, LastSent;
+            internal Timer Retry;
         }
         static readonly ConditionalWeakTable<ClientStructure, Peer> Peers = new ConditionalWeakTable<ClientStructure, Peer>();
         static readonly ConcurrentQueue<Peer> Ready = new ConcurrentQueue<Peer>();
@@ -38,6 +39,7 @@ namespace Aetherfront.Synchronization.Server
         static readonly MethodInfo Visibility = typeof(AetherfrontServerSystem).Assembly.GetType("Server.Aetherfront.AetherfrontVisibility", true)
             .GetMethod("ForAccount", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
         public static long Requests, Coalesced, FullReplies, DeltaReplies, UnchangedReplies;
+        public static long BackpressureRetries;
 
         public static void Enqueue(ClientStructure client, AetherfrontWireRequest request)
         {
@@ -59,32 +61,52 @@ namespace Aetherfront.Synchronization.Server
                 if (!Ready.TryDequeue(out var peer)) { Wake.WaitOne(1000); continue; }
                 long expected; bool delta;
                 lock (peer.Gate) { expected = peer.Expected; delta = peer.Delta; peer.Pending = false; }
-                try { Encode(peer, expected, delta); }
+                bool waitForDrain = false;
+                try { waitForDrain = !Encode(peer, expected, delta); }
                 catch (Exception error) { LunaLog.Error("[Synchronization] Snapshot encoding failed; type=" + error.GetType().Name); }
                 finally
                 {
-                    lock (peer.Gate) { if (peer.Pending) Ready.Enqueue(peer); else peer.Scheduled = false; }
+                    lock (peer.Gate)
+                    {
+                        if (waitForDrain)
+                        {
+                            // Keep the latest request; a one-shot per peer avoids parking the encoder.
+                            peer.Pending = true;
+                            peer.Retry ??= new Timer(Retry, peer, Timeout.Infinite, Timeout.Infinite);
+                            peer.Retry.Change(1000, Timeout.Infinite);
+                            Interlocked.Increment(ref BackpressureRetries);
+                        }
+                        else if (peer.Pending) Ready.Enqueue(peer);
+                        else peer.Scheduled = false;
+                    }
                     SyncTimings.ReportIfDue();
                 }
             }
         }
-        static void Encode(Peer peer, long expected, bool delta)
+        static void Retry(object value)
+        {
+            Ready.Enqueue((Peer)value);
+            Wake.Set();
+        }
+        // False defers only a background snapshot; commands and reliable mutations keep their existing path.
+        static bool Encode(Peer peer, long expected, bool delta)
         {
             var client = peer.Client;
             string account; long revision;
             using (SyncTimings.FleetScope())
             {
-                if (!client.Authenticated || client.DisconnectClient) return;
+                if (!client.Authenticated || client.DisconnectClient) return true;
                 account = AetherfrontServerSystem.GetBoundAccountId(client);
-                if (string.IsNullOrEmpty(account)) return;
+                if (string.IsNullOrEmpty(account)) return true;
                 revision = SnapshotStore.Revision(AetherfrontServerSystem.Store);
             }
             long now = SyncTimings.Start();
             if (peer.Account == account && expected < peer.LastRevision && peer.LastExpected == expected &&
                 now - peer.LastSent < System.Diagnostics.Stopwatch.Frequency * 10)
-            { Interlocked.Increment(ref Coalesced); return; }
+            { Interlocked.Increment(ref Coalesced); return true; }
+            if (!ServerTraffic.CanQueueSnapshot(client)) return false;
             var state = AetherfrontServerSystem.Snapshot();
-            if (state.FindAccount(account)?.Suspended != false) return;
+            if (state.FindAccount(account)?.Suspended != false) return true;
             long filter = SyncTimings.Start();
             var visible = (AetherfrontState)Visibility.Invoke(null, new object[] { state, account });
             SyncTimings.Complete("snapshot.filter.outside-lock", filter);
@@ -113,10 +135,10 @@ namespace Aetherfront.Synchronization.Server
             string interest; int subspace;
             using (SyncTimings.FleetScope())
             {
-                if (!client.Authenticated || client.DisconnectClient || account != AetherfrontServerSystem.GetBoundAccountId(client)) return;
+                if (!client.Authenticated || client.DisconnectClient || account != AetherfrontServerSystem.GetBoundAccountId(client)) return true;
                 // Do not publish an obsolete permissions projection after a concurrent state commit.
                 if (!SnapshotStore.Current(AetherfrontServerSystem.Store, account, state.Revision))
-                { lock (peer.Gate) peer.Pending = true; return; }
+                { lock (peer.Gate) peer.Pending = true; return true; }
                 subspace = client.Subspace;
                 interest = (string)Interest.Invoke(null, new object[] { state, account, subspace });
             }
@@ -126,20 +148,23 @@ namespace Aetherfront.Synchronization.Server
                     Revision = visible.Revision, ServerId = visible.ServerId, StateJson = stateJson, EventsJson = "[]",
                     InterestJson = interest
                 };
-            var data = ServerContext.ServerMessageFactory.CreateNewMessageData<AetherfrontCommandReplyMsgData>();
             long envelope = SyncTimings.Start();
-            data.PayloadJson = AetherfrontProtocol.Serialize(reply);
+            string payload = AetherfrontProtocol.Serialize(reply);
             SyncTimings.Complete("snapshot.envelope.outside-lock", envelope);
             using (SyncTimings.FleetScope())
             {
-                if (!client.Authenticated || client.DisconnectClient || account != AetherfrontServerSystem.GetBoundAccountId(client)) return;
+                if (!client.Authenticated || client.DisconnectClient || account != AetherfrontServerSystem.GetBoundAccountId(client)) return true;
                 if (client.Subspace != subspace || !SnapshotStore.Current(AetherfrontServerSystem.Store, account, state.Revision))
-                { lock (peer.Gate) peer.Pending = true; return; }
+                { lock (peer.Gate) peer.Pending = true; return true; }
+                if (!ServerTraffic.CanQueueSnapshot(client)) return false;
+                var data = ServerContext.ServerMessageFactory.CreateNewMessageData<AetherfrontCommandReplyMsgData>();
+                data.PayloadJson = payload;
                 MessageQueuer.SendToClient<AetherfrontSrvMsg>(client, data);
                 peer.Previous = peer.Account == account ? peer.Last : null; peer.Last = visible; peer.Account = account;
                 peer.PreviousJson = peer.Previous == null ? null : peer.LastJson; peer.LastJson = visibleJson;
                 peer.LastExpected = expected; peer.LastRevision = visible.Revision; peer.LastSent = SyncTimings.Start();
             }
+            return true;
         }
     }
 }
