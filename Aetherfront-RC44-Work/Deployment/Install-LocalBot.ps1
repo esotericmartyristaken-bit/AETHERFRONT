@@ -42,26 +42,40 @@ function Install-LocalBot([string]$Bundle,$Settings,[string]$BotConfig) {
     $acl=Get-Acl -LiteralPath $runtime;$acl.SetAccessRuleProtection($true,$true)
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
     Set-Acl -LiteralPath $runtime -AclObject $acl
-    [IO.File]::WriteAllText((Join-Path $Bundle 'prior-bot-task.xml'),$bot.Xml)
+    $priorBotXml=$bot.Xml
+    [IO.File]::WriteAllText((Join-Path $Bundle 'prior-bot-task.xml'),$priorBotXml)
     [IO.File]::WriteAllText((Join-Path $Bundle 'prior-remote-task.xml'),$remote.Xml)
     Assert-LocalBotIdle $Settings $configuration
     $remote.Enabled=$false
     # Scheduler Stop can leave a redirected Node child alive. Disable triggers
     # first, then stop only the independently verified singleton generation.
+    $handoff='disable previous bot'
+    $candidateRegistered=$false
+    $restartPrevious=$bot.State -eq 4
+    $wasEnabled=$bot.Enabled
+    # UPDATE | DONT_ADD_PRINCIPAL_ACE | IGNORE_REGISTRATION_TRIGGERS.
+    # Preserve the existing S4U principal and ACL; start only after registration.
+    $updateFlags=0x34
+    try {
     $bot.Enabled=$false
+    $handoff='stop old scheduled generation'
     if($remote.State -eq 4){$remote.Stop(0)}
     if($bot.State -eq 4){$bot.Stop(0)}
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while($bot.State -eq 4 -or $remote.State -eq 4){if($timer.Elapsed.TotalSeconds -gt 60){throw 'Control tasks did not stop; production untouched'};Start-Sleep -Milliseconds 200}
     Assert-LocalBotIdle $Settings $configuration
+    $handoff='stop verified old bot child'
     Stop-LocalBotChild $Settings $sid.Value
+    $handoff='update existing bot task'
     $definition.Settings.Enabled=$true
     $definition.Actions.Clear();$action=$definition.Actions.Create(0)
     $action.Path=Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
     $action.Arguments="-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runtime/Start-LocalBot.ps1`" -Settings `"$($Settings.root)/host.json`""
     $action.WorkingDirectory=$Settings.botRoot
     $definition.Settings.RestartCount=3;$definition.Settings.RestartInterval='PT1M'
-    $null=$folder.RegisterTaskDefinition('APF Discord Bot',$definition,6,$account,$null,2)
+    $null=$folder.RegisterTaskDefinition('APF Discord Bot',$definition,$updateFlags,$null,$null,2)
+    $candidateRegistered=$true
+    $handoff='start and authenticate candidate bot'
     $bot=$folder.GetTask('APF Discord Bot');$launched=[DateTime]::UtcNow;$null=$bot.Run($null)
     $timer=[Diagnostics.Stopwatch]::StartNew();$ready=$false;$expectedEntry=(Join-Path $runtime 'APFDiscordBot/src/index.js').Replace('/','\')
     # Cold module scanning on a small host can exceed two minutes. Keep the
@@ -85,5 +99,21 @@ function Install-LocalBot([string]$Bundle,$Settings,[string]$BotConfig) {
         Start-Sleep -Milliseconds 500
     }
     if(-not $ready){throw 'Local bot did not acknowledge authenticated startup; inspect its private logs; production remains running'}
+    } catch {
+        $failure=$_.Exception.Message
+        try {
+            $bot=$folder.GetTask('APF Discord Bot')
+            if($candidateRegistered){
+                $bot.Enabled=$false
+                if($bot.State -eq 4){$bot.Stop(0)}
+                Stop-LocalBotChild $Settings $sid.Value
+                $null=$folder.RegisterTask('APF Discord Bot',$priorBotXml,$updateFlags,$null,$null,2)
+                $bot=$folder.GetTask('APF Discord Bot')
+            }
+            $bot.Enabled=$wasEnabled
+            if($restartPrevious -and $wasEnabled -and $bot.State -ne 4){$null=$bot.Run($null)}
+        } catch { throw "Bot handoff failed at ${handoff}: $failure. Restoring the previous bot also failed: $($_.Exception.Message)" }
+        throw "Bot handoff failed at ${handoff}: $failure. Previous bot task restored; game cutover not attempted."
+    }
     [pscustomobject]@{runtime=$runtime;limitedIdentity=$sid.Value;remoteTaskDisabled=$true;serverTaskChanged=$false;authenticatedStartup=$true;botPid=$holder.pid}
 }
