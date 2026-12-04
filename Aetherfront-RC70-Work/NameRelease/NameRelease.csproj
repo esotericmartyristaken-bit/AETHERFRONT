@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework><AssemblyName>ApfNameRelease</AssemblyName><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><Deterministic>true</Deterministic><NuGetAudit>false</NuGetAudit></PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Server" HintPath="$(ServerRoot)/Server.dll" Private="false" />
+    <Reference Include="AetherfrontCore" HintPath="$(ServerRoot)/AetherfrontCore.dll" Private="false" />
+  </ItemGroup>
+</Project>

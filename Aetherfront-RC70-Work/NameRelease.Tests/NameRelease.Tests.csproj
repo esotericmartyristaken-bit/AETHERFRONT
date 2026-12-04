@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><NuGetAudit>false</NuGetAudit></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NameRelease/NameRelease.csproj" />
+    <Reference Include="Server" HintPath="$(ServerRoot)/Server.dll" />
+    <Reference Include="AetherfrontCore" HintPath="$(ServerRoot)/AetherfrontCore.dll" />
+    <Reference Include="ApfCore" HintPath="$(ServerRoot)/ApfCore.dll" />
+    <Reference Include="JsonFx" HintPath="$(ServerRoot)/JsonFx.dll" />
+  </ItemGroup>
+</Project>
