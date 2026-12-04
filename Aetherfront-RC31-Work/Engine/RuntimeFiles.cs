@@ -83,7 +83,13 @@ namespace KesasInstall
         }
         public static ApfSyncPlan ScanFinal(string gameData,ApfPackManifest manifest,ApfPackState state)
         {
-            try{return ApfPackScanner.Scan(gameData,manifest,state);}
+            try {
+                var plan=ApfPackScanner.Scan(gameData,manifest,state);
+#if KESAS_OWNER_MODS
+                PreparedPack.VerifyOwnerRemovals(gameData,plan);
+#endif
+                return plan;
+            }
             finally{PreparedPack.ReleaseDirectories();}
         }
     }

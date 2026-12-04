@@ -138,6 +138,7 @@ namespace KesasInstall
             ApfPaths.EnsureNoReparsePoints(Root,statePath);
             var state = File.Exists(statePath) ? ApfJson.Deserialize<ApfPackState>(File.ReadAllText(statePath)) : new ApfPackState();
             var old = (state.Packages ?? new List<ApfPackageState>()).ToDictionary(p=>p.Id,StringComparer.OrdinalIgnoreCase);
+            bool keepLocalMods=LocalModOwner.Matches(Root,manifest);
             var needed = new List<ApfPackage>();
             SetProgress("Checking installed files...");
             int checking=0;
@@ -145,19 +146,21 @@ namespace KesasInstall
             {
                 CheckCanceled();
                 SetProgress("Checking package "+(++checking)+" / "+manifest.ManagedPackages.Count+": "+ApfPaths.PackageRoot(package));
-                if (!old.TryGetValue(package.Id,out var installed) || !PackagePresent(package,installed)) needed.Add(package);
+                if (!old.TryGetValue(package.Id,out var installed) || !PackagePresent(package,installed,keepLocalMods)) needed.Add(package);
             }
             var desired = new HashSet<string>(manifest.ManagedPackages.Select(p=>ApfPaths.PackageRoot(p).Split('/')[0]),StringComparer.OrdinalIgnoreCase);
             var allowed = new HashSet<string>((manifest.ProtectedRoots ?? new List<string>()).Select(p=>ApfPaths.NormalizeGameDataRelative(p).Split('/')[0]),StringComparer.OrdinalIgnoreCase);
             foreach(var rule in manifest.ClientOnly) foreach(var root in rule.PathRoots) allowed.Add(ApfPaths.NormalizeGameDataRelative(root).Split('/')[0]);
+            var known=new HashSet<string>(catalog.Full.ManagedPackages.Concat(catalog.Potato.ManagedPackages).Select(p=>ApfPaths.PackageRoot(p).Split('/')[0]),StringComparer.OrdinalIgnoreCase);
             var deletes = new List<ApfDeleteChange>();
+            if(keepLocalMods)deletes.AddRange(LocalModOwner.RemovedFiles(Root,manifest,old.Values));
             foreach(string entry in Directory.GetFileSystemEntries(Path.Combine(Root,"GameData")))
             {
                 string name=Path.GetFileName(entry);
-                if (!desired.Contains(name) && !allowed.Contains(name) && !ApfPaths.IsBuiltInProtectedTopLevel(name.ToLowerInvariant()))
+                if (!desired.Contains(name) && !allowed.Contains(name) && !ApfPaths.IsBuiltInProtectedTopLevel(name.ToLowerInvariant()) &&
+                    !keepLocalMods)
                     deletes.Add(new ApfDeleteChange { RelativePath="GameData/"+name, Reason="Not in the selected install profile" });
             }
-            var known=new HashSet<string>(catalog.Full.ManagedPackages.Concat(catalog.Potato.ManagedPackages).Select(p=>ApfPaths.PackageRoot(p).Split('/')[0]),StringComparer.OrdinalIgnoreCase);
             var extra=deletes.Where(d=>!known.Contains(d.RelativePath.Substring("GameData/".Length))).ToList();
             if(extra.Count>0)SetProgress("Extra mods will be disabled in APF/.disabled-mods; saves and identity stay unchanged.");
             long required=512L*1024*1024;
@@ -405,7 +408,7 @@ namespace KesasInstall
             }
             return true;
         }
-        private bool PackagePresent(ApfPackage package,ApfPackageState state)
+        private bool PackagePresent(ApfPackage package,ApfPackageState state,bool keepLocalMods)
         {
             if(state.Version!=package.Version ||
                !string.Equals(state.ArchiveSha256,package.Sha256,StringComparison.OrdinalIgnoreCase) ||
@@ -414,6 +417,7 @@ namespace KesasInstall
             string path=Path.Combine(Root,"GameData",ApfPaths.PackageRoot(package).Replace('/',Path.DirectorySeparatorChar));
             ApfPaths.EnsureNoReparsePoints(Root,path);
             if(!File.Exists(path) && !Directory.Exists(path))return false;
+            if(keepLocalMods)return true;
             if(!ForceVerification && previousInstall!=null && previousInstall.CanReuse(package,state))return true;
             // Update/profile-change preflight and final verification must agree.
             // Unchanged completed reconnects still bypass this scan entirely.

@@ -47,6 +47,7 @@ namespace KesasInstall
         private static ApfClientUpdateTransaction bundledClient;
         private static string duplicateClient;
         private static Dictionary<string,ApfClientUpdateFile> previousClient;
+        private static readonly Dictionary<string,List<ApfFileState>> unmodifiedFiles=new Dictionary<string,List<ApfFileState>>(StringComparer.OrdinalIgnoreCase);
         public static void Prepare(ApfSyncTransaction value,string requestPath,Action<string> progress,Func<bool> canceled)
         { Prepare(value,requestPath,progress,canceled,null,null); }
         public static void Prepare(ApfSyncTransaction value,string requestPath,Action<string> progress,Func<bool> canceled,List<PreparedPackage> retained,ApfClientUpdateManifest previousManifest)
@@ -213,6 +214,48 @@ namespace KesasInstall
             }
             ReleaseDirectories();
         }
+        public static void PreserveLocalMods(ApfSyncTransaction current)
+        {
+            if(active==null || current.Authorization!=transaction.Authorization ||
+                !LocalModOwner.Matches(current.GameRoot,current.Manifest))return;
+            foreach(var package in active.Packages) {
+                var previous=(current.ExistingState.Packages??new List<ApfPackageState>()).FirstOrDefault(
+                    p=>string.Equals(ApfPaths.NormalizeGameDataRelative(p.Root),package.Root,StringComparison.OrdinalIgnoreCase));
+                string original=Path.Combine(current.GameDataPath,package.Root.Replace('/',Path.DirectorySeparatorChar));
+                var stock=package.Files.ToArray();
+                var inventory=stock.ToDictionary(f=>ApfPaths.NormalizeGameDataRelative(f.Path),StringComparer.OrdinalIgnoreCase);
+                foreach(var item in LocalModOwner.Overlay(current.GameRoot,current.GameDataPath,original,preparedData,previous?.Files,stock)) {
+                    if(!unmodifiedFiles.ContainsKey(package.Id))unmodifiedFiles.Add(package.Id,stock.ToList());
+                    string target=Path.Combine(preparedData,item.Key.Replace('/',Path.DirectorySeparatorChar));
+                    ApfPaths.EnsureNoReparsePoints(current.GameRoot,item.Value);
+                    ApfPaths.EnsureNoReparsePoints(current.GameRoot,target);
+                    if(inventory.TryGetValue(item.Key,out var prior)) {
+                        fileLocks[item.Key].Dispose();fileLocks.Remove(item.Key);
+                        package.Files.Remove(prior);
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    using(var input=new FileStream(item.Value,FileMode.Open,FileAccess.Read,FileShare.Read))
+                    using(var output=new FileStream(target,FileMode.Create,FileAccess.Write,FileShare.None))
+                        input.CopyTo(output);
+                    PlainFile(current.GameRoot,target);
+                    var held=new FileStream(target,FileMode.Open,FileAccess.Read,FileShare.Read);
+                    locks.Add(held);fileLocks.Add(item.Key,held);
+                    using(var hash=SHA256.Create())package.Files.Add(new ApfFileState{Path="GameData/"+item.Key,Sha256=ApfJson.ToHex(hash.ComputeHash(held))});
+                }
+                ReleaseDirectories();
+            }
+        }
+        public static void VerifyOwnerRemovals(string gameData,ApfSyncPlan plan)
+        {
+            if(active==null || !string.Equals(Path.GetFullPath(gameData),Path.GetFullPath(transaction.GameDataPath),StringComparison.OrdinalIgnoreCase) ||
+                !LocalModOwner.Matches(transaction.GameRoot,transaction.Manifest))return;
+            // The owner can keep untracked content, not a file scheduled for removal.
+            plan.Delete.Clear();
+            foreach(var change in transaction.Deletes) {
+                string target=Path.Combine(gameData,ApfPaths.NormalizeGameDataRelative(change.RelativePath).Replace('/',Path.DirectorySeparatorChar));
+                if(File.Exists(target)||Directory.Exists(target))plan.Delete.Add(change);
+            }
+        }
         public static void CommitClient()
         {
             if(bundledClient==null)return;
@@ -299,14 +342,15 @@ namespace KesasInstall
                     if(!GetFileInformationByHandle(fileLocks[file.Substring(gameData.Length+1).Replace('\\','/')].SafeFileHandle.DangerousGetHandle(),out var held)||!GetFileInformationByHandle(current.SafeFileHandle.DangerousGetHandle(),out var now)||held.Volume!=now.Volume||held.IndexHigh!=now.IndexHigh||held.IndexLow!=now.IndexLow)throw new InvalidDataException("Prepared installed file identity changed.");
                 }
             }
-            return package.Files;
+            // Store the upstream inventory, after checking the actual installed overlay.
+            return unmodifiedFiles.TryGetValue(package.Id,out var stock)?stock:package.Files;
         }
         public static bool ClientUnchanged(string root,ApfClientUpdateFile file)
         {
             return active!=null && transaction!=null && previousClient!=null && string.Equals(Path.GetFullPath(root),Path.GetFullPath(transaction.GameRoot),StringComparison.OrdinalIgnoreCase) &&
                 previousClient.TryGetValue(file.Path,out var previous) && previous.SizeBytes==file.SizeBytes && string.Equals(previous.Sha256,file.Sha256,StringComparison.OrdinalIgnoreCase);
         }
-        public static void Close(){active=null;transaction=null;preparedData=null;bundledClient=null;duplicateClient=null;previousClient=null;foreach(var input in locks)input.Dispose();locks.Clear();fileLocks.Clear();ReleaseDirectories();}
+        public static void Close(){active=null;transaction=null;preparedData=null;bundledClient=null;duplicateClient=null;previousClient=null;unmodifiedFiles.Clear();foreach(var input in locks)input.Dispose();locks.Clear();fileLocks.Clear();ReleaseDirectories();}
         public static void ReleaseDirectories(){foreach(var handle in directoryLocks.Values)handle.Dispose();directoryLocks.Clear();}
         private static void PlainFile(string root,string path)
         {

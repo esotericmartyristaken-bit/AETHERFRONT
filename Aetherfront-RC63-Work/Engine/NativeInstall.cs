@@ -142,6 +142,7 @@ namespace KesasInstall
             }
             if(executionLocks.Count==0)throw new InvalidOperationException("KSP must be closed and locked before preserving settings.");
             PreparedPack.RefreshUserSettings(transaction);
+            PreparedPack.PreserveLocalMods(transaction);
             PreparedPack.CommitClient();
             PreparedPack.DisableDuplicate();
             // The optional UI payload is now part of the signed client. Keep
